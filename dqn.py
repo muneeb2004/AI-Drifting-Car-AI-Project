@@ -1,7 +1,6 @@
 from __future__ import generator_stop
 from exp_replay import ExperienceReplay
 import numpy as np
-import tensorflow.contrib.slim as slim
 import tensorflow as tf
 import re
 from processimage import processimage
@@ -63,96 +62,54 @@ class DQN:
         self.pic_size = pic_size
         self.regularization = regularization
         # These default magic values always work with Adam
-        self.global_step = tf.Variable(0, trainable=False)
-        self.increment_global_step_op = tf.assign(self.global_step, self.global_step+1)
-        self.decayed_lr = tf.train.exponential_decay(0.001, self.global_step, 200000, 0.7, staircase=False)
-        lr = self.decayed_lr
-        # lr = 0.001
+        self.global_step = tf.Variable(0, trainable=False, dtype=tf.int64)
+        lr = 0.001
         self.optimizer_params = optimizer_params or dict(learning_rate=lr, epsilon=1e-7)
 
         self.do_training = True
         self.playing_epsilon = 0.0
-        self.session = None
 
         self.state_size = (self.num_frame_stack,) + self.pic_size
         self.global_counter = 0
         self.episode_counter = 0
+        
+        # TF2 models
+        self.train_model = None
+        self.target_model = None
+        self.optimizer = None
 
     def build_graph(self):
-        input_dim_general = (None, self.pic_size[0], self.pic_size[1], self.num_frame_stack)   # (None, 4, 96, 96) changed to (None, 96, 96, 4)
-        input_dim_with_batch = (self.batchsize, self.pic_size[0], self.pic_size[1], self.num_frame_stack) #Input dimensions: (64, 4, 96, 96) changed to (64, 96, 96, 4)
+        # Build train and target networks
+        self.train_model = self.create_model("train")
+        self.target_model = self.create_model("target")
+        
+        # Copy weights from train to target
+        self.update_target_network()
+        
+        # Create optimizer
+        self.optimizer = tf.keras.optimizers.Adam(**self.optimizer_params)
 
-        self.input_prev_state = tf.compat.v1.placeholder(tf.float32, input_dim_general, "prev_state")
-        self.input_next_state = tf.compat.v1.placeholder(tf.float32, input_dim_with_batch, "next_state")
-        self.input_reward = tf.compat.v1.placeholder(tf.float32, self.batchsize, "reward")
-        self.input_actions = tf.compat.v1.placeholder(tf.int32, self.batchsize, "actions")
-        self.input_done_mask = tf.compat.v1.placeholder(tf.int32, self.batchsize, "done_mask")
-
-        # The target Q-values come from the fixed network
-        with tf.compat.v1.variable_scope("fixed"): #64 96 96 3
-            # Create target network which is gonna be fixed and updated every C parameters
-            qsa_targets = self.create_network(self.input_next_state, trainable=False)
-
-        with tf.compat.v1.variable_scope("train"): # ? 96 96 3
-            # Create Prediction/Estimate network which will be trained/updated every 3 frames
-            # Create Prediction/Estimate network which will be trained/updated every 3 frames
-            qsa_estimates = self.create_network(self.input_prev_state, trainable=True)
-
-        self.best_action = tf.argmax(qsa_estimates, axis=1)
-
-        not_done = tf.cast(tf.logical_not(tf.cast(self.input_done_mask, "bool")), "float32")
-        # select the chosen action from each row
-        # in numpy this is qsa_estimates[range(batchsize), self.input_actions]
-        action_slice = tf.stack([tf.range(0, self.batchsize), self.input_actions], axis=1)
-        #
-        q_estimates_for_input_action = tf.gather_nd(qsa_estimates, action_slice)
-
-        #Taken from paper : Loss = [(r + gamma*max Qtarget)-(Q estimate)^2]
-        q_target = tf.reduce_max(qsa_targets, -1) * self.gamma * not_done + self.input_reward
-        training_loss = tf.nn.l2_loss(q_target - q_estimates_for_input_action) / self.batchsize
-
-        # reg_loss = tf.add_n(tf.losses.get_regularization_losses())
-        reg_loss = [0]
-
-        #Adam optimizer
-        optimizer = tf.train.AdamOptimizer(**(self.optimizer_params))
-        #Adadelta optimizer:
-        # optimizer = tf.train.RMSPropOptimizer(**(self.optimizer_params))
-
-        self.train_op = optimizer.minimize(reg_loss + training_loss)
-
-        train_params = self.get_variables("train")
-        fixed_params = self.get_variables("fixed")
-
-
-        assert (len(train_params) == len(fixed_params))
-        self.copy_network_ops = [tf.assign(fixed_v, train_v) for train_v, fixed_v in zip(train_params, fixed_params)]
-
-    def get_variables(self, scope):
-        vars = [t for t in tf.compat.v1.global_variables()
-            if "%s/" % scope in t.name and "Adam" not in t.name]
-        return sorted(vars, key=lambda v: v.name)
-
-    def create_network(self, input, trainable):
-        if trainable:
-            # wr = None
-            wr = tf.compat.v1.keras.regularizers.l2(l=self.regularization)
-        else:
-            wr = None
-
-        net = tf.layers.conv2d(inputs=input, filters=8, kernel_size=(7,7), strides=4, name='conv1', kernel_regularizer=wr)
-        net = tf.nn.relu(net)
-        net = tf.nn.max_pool2d(net, ksize=2, strides=2, padding='SAME')
-        net = tf.layers.conv2d(inputs=net, filters=16, kernel_size=(3, 3), strides=1, name='conv2',
-                               kernel_regularizer=wr)
-        net = tf.nn.relu(net)
-        net = tf.nn.max_pool2d(net, ksize=2, strides=2, padding='SAME')
-        net = tf.layers.flatten(net)
-        net = tf.layers.dense(net, 400, activation=tf.nn.relu, kernel_regularizer=wr)
-        # net = tf.layers.dropout(net, 0.5)
-        q_state_action_values = tf.layers.dense(net, self.dim_actions, activation=None, kernel_regularizer=wr)
-
-        return q_state_action_values
+    def create_model(self, name):
+        """Create a Keras model for the Q-network"""
+        model = tf.keras.Sequential([
+            tf.keras.layers.Conv2D(8, (7, 7), strides=4, activation='relu', 
+                                  kernel_regularizer=tf.keras.regularizers.l2(self.regularization),
+                                  input_shape=(self.pic_size[0], self.pic_size[1], self.num_frame_stack),
+                                  name=f'{name}_conv1'),
+            tf.keras.layers.MaxPooling2D(pool_size=2, strides=2),
+            tf.keras.layers.Conv2D(16, (3, 3), strides=1, activation='relu',
+                                  kernel_regularizer=tf.keras.regularizers.l2(self.regularization),
+                                  name=f'{name}_conv2'),
+            tf.keras.layers.MaxPooling2D(pool_size=2, strides=2),
+            tf.keras.layers.Flatten(),
+            tf.keras.layers.Dense(400, activation='relu',
+                                 kernel_regularizer=tf.keras.regularizers.l2(self.regularization),
+                                 name=f'{name}_dense1'),
+            tf.keras.layers.Dense(self.dim_actions, activation=None,
+                                 kernel_regularizer=tf.keras.regularizers.l2(self.regularization),
+                                 name=f'{name}_output')
+        ], name=name)
+        return model
 
     # def check_early_stop(self, reward, totalreward):
     #     return False, 0.0
@@ -170,18 +127,47 @@ class DQN:
             r = 1.0 - self.global_counter / float(self.epsilon_decay_steps)
             return self.min_epsilon + (self.initial_epsilon - self.min_epsilon) * r
 
+    @tf.function
+    def train_step(self, prev_state, next_state, reward, actions, done_mask):
+        """Single training step using TF2 eager execution"""
+        with tf.GradientTape() as tape:
+            # Get Q values from target network
+            qsa_targets = self.target_model(next_state, training=False)
+            
+            # Get Q values from train network
+            qsa_estimates = self.train_model(prev_state, training=True)
+            
+            # Calculate target Q values
+            not_done = tf.cast(tf.logical_not(tf.cast(done_mask, tf.bool)), tf.float32)
+            q_target = tf.reduce_max(qsa_targets, axis=-1) * self.gamma * not_done + reward
+            
+            # Get Q values for actions taken
+            action_indices = tf.stack([tf.range(self.batchsize), actions], axis=1)
+            q_estimates_for_input_action = tf.gather_nd(qsa_estimates, action_indices)
+            
+            # Calculate loss
+            training_loss = tf.reduce_mean(tf.square(q_target - q_estimates_for_input_action))
+            
+            # Add regularization losses
+            reg_loss = sum(self.train_model.losses)
+            total_loss = training_loss + reg_loss
+        
+        # Apply gradients
+        gradients = tape.gradient(total_loss, self.train_model.trainable_variables)
+        self.optimizer.apply_gradients(zip(gradients, self.train_model.trainable_variables))
+        
+        return total_loss
+
     def train(self):
         batch = self.exp_history.sample_mini_batch(self.batchsize)
-        # Feed dict
-        fd = {
-            self.input_reward: "reward",
-            self.input_prev_state: "prev_state",
-            self.input_next_state: "next_state",
-            self.input_actions: "actions",
-            self.input_done_mask: "done_mask"
-        }
-        fd1 = {ph: batch[k] for ph, k in fd.items()}
-        self.session.run([self.train_op], fd1)
+        
+        prev_state = tf.constant(batch["prev_state"], dtype=tf.float32)
+        next_state = tf.constant(batch["next_state"], dtype=tf.float32)
+        reward = tf.constant(batch["reward"], dtype=tf.float32)
+        actions = tf.constant(batch["actions"], dtype=tf.int32)
+        done_mask = tf.constant(batch["done_mask"], dtype=tf.int32)
+        
+        self.train_step(prev_state, next_state, reward, actions, done_mask)
 
     def play_episode(self, render, load_checkpoint):
         eh = (
@@ -192,7 +178,12 @@ class DQN:
         total_score = 0
         frames_in_episode = 0
 
-        first_frame = self.env.reset()
+        # Gym v2 reset returns (observation, info)
+        result = self.env.reset()
+        if isinstance(result, tuple):
+            first_frame, _ = result
+        else:
+            first_frame = result
         first_frame_pp = processimage.process_image(first_frame)
 
         eh.start_new_episode(first_frame_pp)
@@ -200,17 +191,15 @@ class DQN:
         epsilon = self.get_epsilon()
         while True:
             if np.random.rand() > epsilon and not load_checkpoint:
-                action_idx = self.session.run(
-                    self.best_action,
-                    {self.input_prev_state: eh.current_state()[np.newaxis, ...]}
-                )[0]
+                current_state = eh.current_state()[np.newaxis, ...]
+                q_values = self.train_model(current_state, training=False)
+                action_idx = tf.argmax(q_values[0]).numpy()
             elif not load_checkpoint:
                 action_idx = self.get_random_action()
             elif load_checkpoint:
-                action_idx = self.session.run(
-                    self.best_action,
-                    {self.input_prev_state: eh.current_state()[np.newaxis, ...]}
-                )[0]
+                current_state = eh.current_state()[np.newaxis, ...]
+                q_values = self.train_model(current_state, training=False)
+                action_idx = tf.argmax(q_values[0]).numpy()
 
             if self.action_map is not None:
                 action = self.action_map[action_idx]
@@ -220,9 +209,14 @@ class DQN:
             reward = 0
             score = 0
             for _ in range(self.frame_skip):
-                observation, r, done, info = self.env.step(action)
-                if render:
-                    self.env.render()
+                # Gym v2 step returns (observation, reward, terminated, truncated, info)
+                step_result = self.env.step(action)
+                if len(step_result) == 5:
+                    observation, r, terminated, truncated, info = step_result
+                    done = terminated or truncated
+                else:
+                    observation, r, done, info = step_result
+                # No need to call render() in gym v2 with render_mode set
 
 
                 score += r
@@ -248,8 +242,8 @@ class DQN:
 
             if self.do_training:
                 self.global_counter += 1
-                step = self.session.run(self.increment_global_step_op)
-                if self.global_counter % self.target_network_update_freq:
+                self.global_step.assign_add(1)
+                if self.global_counter % self.target_network_update_freq == 0:
                     self.update_target_network()
                 train_cond = (
                     self.exp_history.counter >= self.min_experience_size and
@@ -265,4 +259,10 @@ class DQN:
                 return total_score, total_reward, frames_in_episode, epsilon
 
     def update_target_network(self):
-        self.session.run(self.copy_network_ops)
+        """Copy weights from train network to target network"""
+        self.target_model.set_weights(self.train_model.get_weights())
+
+    def load_tf1_weights(self, checkpoint_path):
+        """Load weights from TensorFlow 1.x checkpoint"""
+        print("Loading TF1 checkpoint is not fully supported in TF2.")
+        print("You may need to retrain or convert the checkpoint manually.")
